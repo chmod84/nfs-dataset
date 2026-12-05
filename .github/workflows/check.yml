@@ -1,0 +1,18 @@
+name: check
+
+on: [push, pull_request]
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: profile.py compiles with Python 3
+        run: python3 -m py_compile profile.py
+
+      - name: profile.py is plain ASCII (non-ASCII source breaks under Python 2)
+        run: "! grep -nP '[^\\x00-\\x7F]' profile.py"
+
+      - name: shellcheck
+        run: shellcheck nfs-server.sh nfs-client.sh

@@ -1,160 +1,193 @@
-"""This profile sets up a network of compute nodes connected to a NFS server which in turn mounts a dataset
+"""A set of compute nodes that share a persistent CloudLab dataset over NFS.
 
+A dedicated node (`nfs`) maps a remote dataset (long-term or short-term) at
+`/nfs` and exports it over NFSv4.2 on a private LAN; every compute node
+(`node1` ... `nodeN`) mounts it at `/nfs`. The dataset can be mapped
+read-write, read-only (this also works while the dataset is in its grace
+period) or as a writable clone whose changes are discarded when the
+experiment ends. Without a dataset, the profile only creates the compute
+nodes, connected by a LAN when there are at least two of them.
+
+Instructions:
+The dataset is mounted at `/nfs` on all nodes. If you asked for local scratch
+space, it is mounted at `/mydata` on each compute node. The setup scripts run
+at every boot and log to `/var/log/nfs-dataset.log`.
+
+Only the dataset is persistent: `/mydata` and everything else on the nodes
+is lost when the experiment ends.
 """
 
 # Import the Portal object.
 import geni.portal as portal
 # Import the ProtoGENI library.
 import geni.rspec.pg as pg
-# Import the Emulab specific extensions.
-import geni.rspec.emulab as emulab
+# Import the Emulab specific extensions (remote datasets, link options).
+import geni.rspec.emulab as emulab  # noqa: F401
 
-# Create a portal context.
+# Names and paths shared with the setup scripts, which get them as arguments.
+NFS_SERVER = "nfs"
+NFS_LAN = "nfsLan"
+NFS_DIR = "/nfs"
+SCRATCH_DIR = "/mydata"
+REPO_DIR = "/local/repository"
+
+IMAGES = [
+    ("urn:publicid:IDN+emulab.net+image+emulab-ops//UBUNTU24-64-STD", "Ubuntu 24.04"),
+    ("urn:publicid:IDN+emulab.net+image+emulab-ops//UBUNTU22-64-STD", "Ubuntu 22.04"),
+]
+
+DATASET_MODES = [
+    ("rw", "Read-write"),
+    ("ro", "Read-only (also works during the dataset grace period)"),
+    ("rwclone", "Writable clone (changes are lost when the experiment ends)"),
+]
+
 pc = portal.Context()
-
-# Create a Request object to start building the RSpec.
 request = pc.makeRequestRSpec()
 
-# Only Ubuntu images supported.
-imageList = [
-    ('urn:publicid:IDN+emulab.net+image+emulab-ops//UBUNTU18-64-STD', 'UBUNTU 18.04'),
-    ('urn:publicid:IDN+emulab.net+image+emulab-ops//UBUNTU16-64-STD', 'UBUNTU 16.04'),
-]
+pc.defineParameter(
+    "clientCount", "Number of compute nodes",
+    portal.ParameterType.INTEGER, 1)
 
-trueFalse = [
-    ('False', 'False'),
-    ('True', 'True'),
-]
+pc.defineParameter(
+    "osImage", "OS image",
+    portal.ParameterType.IMAGE, IMAGES[0], IMAGES,
+    longDescription="Disk image of the NFS server and, unless you give "
+    "per-node images below, of the compute nodes.")
 
-# Do not change these unless you change the setup scripts too.
-nfsServerName = "nfs"
-nfsLanName    = "nfsLan"
-nfsDirectory  = "/nfs"
+pc.defineParameter(
+    "datasetURN", "Dataset URN",
+    portal.ParameterType.STRING, "",
+    longDescription="URN of the remote dataset to share, for example "
+    "urn:publicid:IDN+utah.cloudlab.us:myproject-pg0+ltdataset+mydata. "
+    "Instantiate the profile on the cluster that hosts the dataset. "
+    "Leave it empty to get only the compute nodes, without an NFS server.")
 
-# Number of NFS clients (there is always a server)
-pc.defineParameter("clientCount", "Number of Compute Nodes (1-10)",
-                   portal.ParameterType.INTEGER, 1)
+pc.defineParameter(
+    "datasetMode", "Dataset access",
+    portal.ParameterType.STRING, DATASET_MODES[0], DATASET_MODES)
 
-pc.defineParameter("osImage", "Select OS image",
-                   portal.ParameterType.IMAGE,
-                   imageList[0], imageList)
+pc.defineParameter(
+    "phystype", "Compute node type",
+    portal.ParameterType.STRING, "",
+    longDescription="Hardware type of the compute nodes (for example "
+    "c6525-25g). Leave it empty to let the resource mapper choose.",
+    advanced=True)
 
-pc.defineParameter("datasetURN",  "Dataset URN",
-                   portal.ParameterType.STRING, "",
-                   longDescription="Provide the URN of the Dataset you want to use in this experiment")
+pc.defineParameter(
+    "serverType", "NFS server node type",
+    portal.ParameterType.STRING, "",
+    longDescription="Hardware type of the NFS server. Leave it empty to let "
+    "the resource mapper choose.",
+    advanced=True)
 
-pc.defineParameter("datasetReadOnly", "Mount Dataset Readonly",
-                   portal.ParameterType.STRING,
-                   trueFalse[0], trueFalse)
+pc.defineParameter(
+    "localStorage", "Local scratch space per compute node (GB)",
+    portal.ParameterType.INTEGER, 0,
+    longDescription="Size of an ephemeral file system mounted at /mydata on "
+    "each compute node; 0 for none.",
+    advanced=True)
 
+pc.defineStructParameter(
+    "nodeImages", "Per-node disk images", [],
+    multiValue=True, itemDefaultValue={}, min=0, max=None,
+    members=[
+        portal.Parameter(
+            "image", "Disk image URN", portal.ParameterType.STRING, ""),
+    ],
+    longDescription="Optional disk image URNs (for example snapshots) for "
+    "node1, node2, ... in this order. Empty entries, and nodes without an "
+    "entry, use the OS image above.",
+    advanced=True)
 
-pc.defineParameter("phystype",  "Optional physical node type",
-                   portal.ParameterType.STRING, "",
-                   longDescription="Specify a physical node type (pc3000,d710,etc) " +
-                   "instead of letting the resource mapper choose for you.")
-
-pc.defineParameter("localStorage", "Extra local storage in GB",
-                   portal.ParameterType.INTEGER, 0)
-
-pc.defineParameter("node1",  "Node 1 URN",
-                   portal.ParameterType.STRING, "",
-                   longDescription="Provide the URN of node1, if available")
-
-pc.defineParameter("node2",  "Node 2 URN",
-                   portal.ParameterType.STRING, "",
-                   longDescription="Provide the URN of node2, if available")
-
-pc.defineParameter("node3",  "Node 3 URN",
-                   portal.ParameterType.STRING, "",
-                   longDescription="Provide the URN of node3, if available")
-
-pc.defineParameter("node4",  "Node 4 URN",
-                   portal.ParameterType.STRING, "",
-                   longDescription="Provide the URN of node4, if available")
-
-pc.defineParameter("node5",  "Node 5 URN",
-                   portal.ParameterType.STRING, "",
-                   longDescription="Provide the URN of node4, if available")
-
-pc.defineParameter("node6",  "Node 6 URN",
-                   portal.ParameterType.STRING, "",
-                   longDescription="Provide the URN of node4, if available")
-
-pc.defineParameter("node7",  "Node 7 URN",
-                   portal.ParameterType.STRING, "",
-                   longDescription="Provide the URN of node4, if available")
-
-pc.defineParameter("node8",  "Node 8 URN",
-                   portal.ParameterType.STRING, "",
-                   longDescription="Provide the URN of node4, if available")
-
-pc.defineParameter("node9",  "Node 9 URN",
-                   portal.ParameterType.STRING, "",
-                   longDescription="Provide the URN of node4, if available")
-
-pc.defineParameter("node10",  "Node 10 URN",
-                   portal.ParameterType.STRING, "",
-                   longDescription="Provide the URN of node4, if available")
-
-
-# Always need this when using parameters
 params = pc.bindParameters()
 
-# The NFS network. All these options are required.
-nfsLan = request.LAN(nfsLanName)
-nfsLan.best_effort       = True
-nfsLan.vlan_tagging      = True
-nfsLan.link_multiplexing = True
+dataset = params.datasetURN.strip()
+phystype = params.phystype.strip()
+serverType = params.serverType.strip()
+nodeImages = [(item.get("image") or "").strip() for item in params.nodeImages]
 
-if params.datasetURN != "":
-
-	# The NFS server.
-	nfsServer = request.RawPC(nfsServerName)
-	nfsServer.disk_image = params.osImage
-	# Attach server to lan.
-	nfsLan.addInterface(nfsServer.addInterface())
-	# Initialization script for the server
-	nfsServer.addService(pg.Execute(shell="sh", command="sudo /bin/bash /local/repository/nfs-server.sh"))
-
-	# Special node that represents the ISCSI device where the dataset resides
-	dsnode = request.RemoteBlockstore("dsnode", nfsDirectory)
-	dsnode.dataset = params.datasetURN
-	dsnode.readonly = False
-	if params.datasetReadOnly == "True":
-		dsnode.readonly = True
-		pass
-	# Link between the nfsServer and the ISCSI device that holds the dataset
-	dslink = request.Link("dslink")
-	dslink.addInterface(dsnode.interface)
-	dslink.addInterface(nfsServer.addInterface())
-	# Special attributes for this link that we must use.
-	dslink.best_effort = True
-	dslink.vlan_tagging = True
-	dslink.link_multiplexing = True
-	pass
+if params.clientCount < 1:
+    pc.reportError(portal.ParameterError(
+        "You need at least one compute node.", ["clientCount"]))
+if params.localStorage < 0:
+    pc.reportError(portal.ParameterError(
+        "The scratch space cannot be negative.", ["localStorage"]))
+if dataset and not dataset.startswith("urn:publicid:IDN+"):
+    pc.reportError(portal.ParameterError(
+        "This is not a dataset URN (it should start with urn:publicid:IDN+).",
+        ["datasetURN"]))
+if params.datasetMode not in [mode for mode, _ in DATASET_MODES]:
+    pc.reportError(portal.ParameterError(
+        "Unknown dataset access mode.", ["datasetMode"]))
+if len(nodeImages) > params.clientCount:
+    pc.reportError(portal.ParameterError(
+        "There are more per-node images than compute nodes.",
+        ["nodeImages", "clientCount"]))
+pc.verifyParameters()
 
 
-# The NFS clients, also attached to the NFS lan.
-for i in range(1, params.clientCount+1):
+def startup(script, *args):
+    """A startup service that runs a script of this repository as root."""
+    command = "sudo /bin/bash %s/%s %s" % (REPO_DIR, script, " ".join(args))
+    return pg.Execute(shell="sh", command=command)
+
+
+# The NFS LAN connects the NFS server (if any) and the compute nodes, and a
+# LAN needs at least two members. It is created after the nodes, which
+# avoids a portal bug with multi-cluster experiments.
+useLan = params.clientCount + (1 if dataset else 0) >= 2
+lanInterfaces = []
+
+if dataset:
+    # The NFS server.
+    nfsServer = request.RawPC(NFS_SERVER)
+    nfsServer.disk_image = params.osImage
+    if serverType:
+        nfsServer.hardware_type = serverType
+    if useLan:
+        lanInterfaces.append(nfsServer.addInterface())
+    nfsServer.addService(startup("nfs-server.sh", NFS_LAN, NFS_DIR,
+                                 params.datasetMode))
+
+    # Special node that represents the iSCSI device holding the dataset.
+    dsnode = request.RemoteBlockstore("dsnode", NFS_DIR)
+    dsnode.dataset = dataset
+    dsnode.readonly = params.datasetMode == "ro"
+    dsnode.rwclone = params.datasetMode == "rwclone"
+
+    # Link between the NFS server and the dataset, with the attributes
+    # that links to remote datasets require.
+    dslink = request.Link("dslink")
+    dslink.addInterface(dsnode.interface)
+    dslink.addInterface(nfsServer.addInterface())
+    dslink.best_effort = True
+    dslink.vlan_tagging = True
+    dslink.link_multiplexing = True
+
+# The compute nodes, which are the NFS clients.
+for i in range(1, params.clientCount + 1):
     node = request.RawPC("node%d" % i)
-    node.disk_image = params.osImage
-    # Initialization script for the clients
-    nfsLan.addInterface(node.addInterface())
-    if params.datasetURN != "":
-    	node.addService(pg.Execute(shell="sh", command="sudo /bin/bash /local/repository/nfs-client.sh"))
-        pass
-    if params.phystype != "":
-        node.hardware_type = params.phystype
-        pass
-    if params["node"+str(i)] != "":
-	node.disk_image=params["node"+str(i)]
-        pass
-    if params.localStorage != 0:
-	bsName="bs"+str(i)
-        bs = node.Blockstore(bsName, "/mydata")
-        bs.size=str(params.localStorage)+"GB"
-    pass
+    customImage = nodeImages[i - 1] if i <= len(nodeImages) else ""
+    node.disk_image = customImage or params.osImage
+    if phystype:
+        node.hardware_type = phystype
+    if useLan:
+        lanInterfaces.append(node.addInterface())
+    if dataset:
+        node.addService(startup("nfs-client.sh", NFS_LAN, NFS_DIR,
+                                params.datasetMode, NFS_SERVER))
+    if params.localStorage > 0:
+        bs = node.Blockstore("node%d-bs" % i, SCRATCH_DIR)
+        bs.size = "%dGB" % params.localStorage
 
+if useLan:
+    nfsLan = request.LAN(NFS_LAN)
+    nfsLan.best_effort = True
+    nfsLan.vlan_tagging = True
+    nfsLan.link_multiplexing = True
+    for iface in lanInterfaces:
+        nfsLan.addInterface(iface)
 
 # Print the RSpec to the enclosing page.
 pc.printRequestRSpec(request)
