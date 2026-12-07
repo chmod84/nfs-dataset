@@ -23,10 +23,16 @@ example profile by Leigh Stoller and Mike Hibler.
 | NFS server node type (`serverType`) | any | Hardware type of the NFS server. Advanced. |
 | Local scratch space (`localStorage`) | 0 | GB of ephemeral storage mounted at `/mydata` on each compute node. Advanced. |
 | Per-node disk images (`nodeImages`) | none | Disk image URNs (for example snapshots) for `node1`, `node2`, ... in order. Advanced. |
+| Cluster (`cluster`) | any | Cluster of all the nodes. With a dataset, leave it empty: the nodes go to the cluster that hosts the dataset (another cluster is an error). Without a dataset, empty means the cluster you pick when you instantiate from the web interface. Advanced. |
 
 ## Notes
 
-- A remote dataset lives on one cluster: instantiate the profile there.
+- A remote dataset lives on one cluster: the profile reads it from the dataset
+  URN and binds all the nodes there. This also makes the profile usable
+  through the [Portal API](https://gitlab.flux.utah.edu/emulab/portal-api),
+  which cannot choose a cluster and puts unbound nodes on its default one.
+  Without a dataset, give the cluster with the `cluster` parameter when you
+  use the API.
 - Only the dataset is persistent. `/mydata` and everything else on the nodes
   is lost when the experiment ends.
 - The setup scripts run at every boot and log to `/var/log/nfs-dataset.log`.
