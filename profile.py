@@ -1,24 +1,31 @@
-"""A set of compute nodes that share a persistent CloudLab dataset over NFS.
+"""A set of compute nodes that share one or two persistent CloudLab datasets
+over NFS.
 
 A dedicated node (`nfs`) maps a remote dataset (long-term or short-term) at
 `/nfs` and exports it over NFSv4.2 on a private LAN; every compute node
-(`node1` ... `nodeN`) mounts it at `/nfs`. The dataset can be mapped
-read-write, read-only (this also works while the dataset is in its grace
-period) or as a writable clone whose changes are discarded when the
-experiment ends. Without a dataset, the profile only creates the compute
-nodes, connected by a LAN when there are at least two of them.
+(`node1` ... `nodeN`) mounts it at `/nfs`. A second dataset, if you give one,
+is shared in the same way at `/nfs2`: for example, to copy one dataset into
+the other. Each dataset can be mapped read-write, read-only (this also works
+while the dataset is in its grace period) or as a writable clone whose
+changes are discarded when the experiment ends. Without a dataset, the
+profile only creates the compute nodes, connected by a LAN when there are at
+least two of them.
 
 All the nodes are placed on the cluster that hosts the dataset (or, without a
 dataset, on the cluster chosen with the Cluster parameter, if any), so the
 profile can also be instantiated through the Portal API, which cannot choose
-a cluster.
+a cluster. The two datasets must be on the same cluster.
 
 Instructions:
-The dataset is mounted at `/nfs` on all nodes. If you asked for local scratch
-space, it is mounted at `/mydata` on each compute node. The setup scripts run
-at every boot and log to `/var/log/nfs-dataset.log`.
+The dataset is mounted at `/nfs` on all nodes, and the second dataset, if
+any, at `/nfs2`. If you asked for local scratch space, it is mounted at
+`/mydata` on each compute node. The setup scripts run at every boot and log
+to `/var/log/nfs-dataset.log`.
 
-Only the dataset is persistent: `/mydata` and everything else on the nodes
+To copy one dataset into the other, do it on the `nfs` node, where both are
+local file systems: from a compute node every byte would cross NFS twice.
+
+Only the datasets are persistent: `/mydata` and everything else on the nodes
 is lost when the experiment ends.
 """
 
@@ -33,6 +40,7 @@ import geni.rspec.emulab as emulab  # noqa: F401
 NFS_SERVER = "nfs"
 NFS_LAN = "nfsLan"
 NFS_DIR = "/nfs"
+NFS_DIR2 = "/nfs2"
 SCRATCH_DIR = "/mydata"
 REPO_DIR = "/local/repository"
 
@@ -85,6 +93,18 @@ pc.defineParameter(
 
 pc.defineParameter(
     "datasetMode", "Dataset access",
+    portal.ParameterType.STRING, DATASET_MODES[0], DATASET_MODES)
+
+pc.defineParameter(
+    "dataset2URN", "Second dataset URN",
+    portal.ParameterType.STRING, "",
+    longDescription="URN of a second remote dataset, shared at /nfs2 like "
+    "the first one at /nfs: for example, to copy one dataset into the "
+    "other. It needs the first dataset and must be on the same cluster. "
+    "Leave it empty for a single dataset.")
+
+pc.defineParameter(
+    "dataset2Mode", "Second dataset access",
     portal.ParameterType.STRING, DATASET_MODES[0], DATASET_MODES)
 
 pc.defineParameter(
@@ -151,11 +171,13 @@ def datasetCluster(urn):
 
 
 dataset = params.datasetURN.strip()
+dataset2 = params.dataset2URN.strip()
 phystype = params.phystype.strip()
 serverType = params.serverType.strip()
 nodeImages = [(item.get("image") or "").strip() for item in params.nodeImages]
 cluster = params.cluster.strip()
 datasetCM = datasetCluster(dataset) if dataset else ""
+dataset2CM = datasetCluster(dataset2) if dataset2 else ""
 
 if params.clientCount < 1:
     pc.reportError(portal.ParameterError(
@@ -182,6 +204,31 @@ elif cluster and datasetCM and cluster != datasetCM:
 if params.datasetMode not in [mode for mode, _ in DATASET_MODES]:
     pc.reportError(portal.ParameterError(
         "Unknown dataset access mode.", ["datasetMode"]))
+if dataset2 and not dataset:
+    pc.reportError(portal.ParameterError(
+        "The second dataset needs the first one: with a single dataset, "
+        "give it as the Dataset URN.", ["dataset2URN", "datasetURN"]))
+elif dataset2 and not dataset2.startswith("urn:publicid:IDN+"):
+    pc.reportError(portal.ParameterError(
+        "This is not a dataset URN (it should start with urn:publicid:IDN+).",
+        ["dataset2URN"]))
+elif dataset2 and not dataset2CM:
+    pc.reportError(portal.ParameterError(
+        "Cannot tell from this URN which cluster hosts the dataset (expected "
+        "urn:publicid:IDN+<cluster>:<project>+<type>+<name>).",
+        ["dataset2URN"]))
+elif dataset2 and dataset2 == dataset:
+    pc.reportError(portal.ParameterError(
+        "The second dataset is the same as the first.",
+        ["dataset2URN", "datasetURN"]))
+elif dataset2 and datasetCM and dataset2CM != datasetCM:
+    pc.reportError(portal.ParameterError(
+        "The two datasets are on different clusters (%s and %s): the NFS "
+        "server can only map datasets of its own cluster."
+        % (datasetCM, dataset2CM), ["dataset2URN", "datasetURN"]))
+if params.dataset2Mode not in [mode for mode, _ in DATASET_MODES]:
+    pc.reportError(portal.ParameterError(
+        "Unknown dataset access mode.", ["dataset2Mode"]))
 if len(nodeImages) > params.clientCount:
     pc.reportError(portal.ParameterError(
         "There are more per-node images than compute nodes.",
@@ -205,6 +252,17 @@ def place(node):
         node.component_manager_id = nodesCM
 
 
+# The datasets to share: mount point, URN and access mode of each. The
+# setup scripts get the mount points and the modes as arguments.
+datasets = []
+if dataset:
+    datasets.append((NFS_DIR, dataset, params.datasetMode))
+if dataset and dataset2:
+    datasets.append((NFS_DIR2, dataset2, params.dataset2Mode))
+shares = []
+for directory, _, mode in datasets:
+    shares += [directory, mode]
+
 # The NFS LAN connects the NFS server (if any) and the compute nodes, and a
 # LAN needs at least two members. It is created after the nodes, which
 # avoids a portal bug with multi-cluster experiments.
@@ -220,24 +278,30 @@ if dataset:
         nfsServer.hardware_type = serverType
     if useLan:
         lanInterfaces.append(nfsServer.addInterface())
-    nfsServer.addService(startup("nfs-server.sh", NFS_LAN, NFS_DIR,
-                                 params.datasetMode))
+    nfsServer.addService(startup("nfs-server.sh", NFS_LAN, *shares))
 
-    # Special node that represents the iSCSI device holding the dataset.
-    dsnode = request.RemoteBlockstore("dsnode", NFS_DIR)
-    place(dsnode)
-    dsnode.dataset = dataset
-    dsnode.readonly = params.datasetMode == "ro"
-    dsnode.rwclone = params.datasetMode == "rwclone"
+    # The first dataset is "dsnode" on "dslink", as it has always been; the
+    # second is "dsnode2" on "dslink2".
+    for number, (directory, urn, mode) in enumerate(datasets, 1):
+        suffix = "" if number == 1 else str(number)
 
-    # Link between the NFS server and the dataset, with the attributes
-    # that links to remote datasets require.
-    dslink = request.Link("dslink")
-    dslink.addInterface(dsnode.interface)
-    dslink.addInterface(nfsServer.addInterface())
-    dslink.best_effort = True
-    dslink.vlan_tagging = True
-    dslink.link_multiplexing = True
+        # Special node that represents the iSCSI device holding the dataset.
+        dsnode = request.RemoteBlockstore("dsnode" + suffix, directory)
+        place(dsnode)
+        dsnode.dataset = urn
+        dsnode.readonly = mode == "ro"
+        dsnode.rwclone = mode == "rwclone"
+
+        # Link between the NFS server and the dataset, on an interface of
+        # its own and with the attributes that links to remote datasets
+        # require: with them, the links and the NFS LAN can share one
+        # physical interface.
+        dslink = request.Link("dslink" + suffix)
+        dslink.addInterface(dsnode.interface)
+        dslink.addInterface(nfsServer.addInterface())
+        dslink.best_effort = True
+        dslink.vlan_tagging = True
+        dslink.link_multiplexing = True
 
 # The compute nodes, which are the NFS clients.
 for i in range(1, params.clientCount + 1):
@@ -250,8 +314,9 @@ for i in range(1, params.clientCount + 1):
     if useLan:
         lanInterfaces.append(node.addInterface())
     if dataset:
+        # The first dataset and the server, then any further dataset.
         node.addService(startup("nfs-client.sh", NFS_LAN, NFS_DIR,
-                                params.datasetMode, NFS_SERVER))
+                                params.datasetMode, NFS_SERVER, *shares[2:]))
     if params.localStorage > 0:
         bs = node.Blockstore("node%d-bs" % i, SCRATCH_DIR)
         bs.size = "%dGB" % params.localStorage
